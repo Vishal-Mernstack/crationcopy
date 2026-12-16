@@ -28,3 +28,51 @@ test('migration preserves historical work events without fabricating verified ca
  INSERT INTO assignments VALUES(1,1,2,1,'2026-12-01T00:00:00Z',NULL,NULL,'');
  INSERT INTO events VALUES(1,1,1,2,'worked','Interested','Converted',2,2,'Legacy conversion','2026-12-03','2026-12-01T00:00:00Z');`);old.close();const s=openStore(path);const admin={id:1,role:'admin'},d=s.detail(admin,1);assert.equal(d.lead.status,'Converted');assert.equal(d.lead.lifetime_attempts,0);assert.equal(d.lead.follow_up,'2026-12-03');assert.equal(d.history[0].note,'Legacy conversion');assert.equal(s.report(admin,'2026-12-01','2026-12-01')[0].legacy_updates,1);assert.equal(s.report(admin,'2026-12-01','2026-12-01')[0].attempts,0);s.db.close();});
 test('scheduled second touch stops on an attributed inbound reply',t=>{const{s,admin,a}=fixture(t),[id]=add(s,admin);let l=s.detail(admin,id).lead;s.edit(admin,id,{version:l.version,consent:'opt-in',evidence:'Form'});s.assign(admin,[id],a.id,'');let c=s.createCampaign(admin,{name:'Follow-up',channel:'email',template:'Hello',followupTemplate:'Any questions?',followupHours:24,scheduledAt:new Date(Date.now()-1000).toISOString(),maxRecipients:1});s.approveCampaign(admin,c.id);const job=s.claimOutbox();s.finishOutbox(job.id,{status:'Sent',ref:'first-message'});assert.equal(s.get("SELECT count(*) n FROM outbox WHERE campaign_id=? AND step=2 AND status='Queued'",c.id).n,1);l=s.detail(a,id).lead;s.communicate(a,id,{version:l.version,channel:'email',direction:'inbound',note:'Replied',campaignId:c.id});s.run("UPDATE outbox SET next_at=? WHERE step=2",new Date(Date.now()-1000).toISOString());assert.equal(s.claimOutbox(),null);assert.equal(s.get('SELECT status FROM outbox WHERE step=2').status,'Suppressed');assert.equal(s.campaigns(admin)[0].replies,1);});
+
+test('team portfolio counts current ownership while last activity retains original employee attribution',t=>{
+ const{s,admin,a,b}=fixture(t),[first,second,third]=add(s,admin,3);
+ s.assign(admin,[first,second,third],a.id,'');
+ let snapshot=s.teamPerformance(admin).find(u=>u.id===a.id);
+ assert.equal(snapshot.assigned_now,3);assert.equal(snapshot.interested_now,0);assert.equal(snapshot.last_activity,null);
+ call(s,a,first,{temperature:'Hot',note:'First conversation'});
+ call(s,a,first,{temperature:'Hot',note:'Second conversation; still interested'});
+ call(s,a,second,{temperature:'Cold',note:'Cold prospect'});
+ call(s,a,third,{status:'Call Back',outcome:'Did not pick up',followUp:'2026-12-17T11:00',note:'Retry tomorrow'});
+ snapshot=s.teamPerformance(admin).find(u=>u.id===a.id);
+ assert.deepEqual([snapshot.interested_now,snapshot.hot_now,snapshot.cold_now,snapshot.callback_now],[2,1,1,1]);
+ assert.equal(snapshot.last_activity.lead_id,third);assert.equal(snapshot.last_activity.new_status,'Call Back');
+ assert.equal(snapshot.last_activity.outcome,'Did not pick up');assert.equal(snapshot.last_activity.note,'Retry tomorrow');
+ const lastId=snapshot.last_activity.id;
+ s.assign(admin,[first,third],b.id,'Manager redistribution');
+ const after=s.teamPerformance(admin),old=after.find(u=>u.id===a.id),next=after.find(u=>u.id===b.id);
+ assert.deepEqual([old.assigned_now,old.interested_now,next.assigned_now,next.interested_now,next.untouched_now],[1,1,2,0,2]);
+ assert.equal(old.last_activity.id,lastId);assert.equal(next.last_activity,null);
+ const archived=s.detail(admin,second).lead;s.archive(admin,second,{version:archived.version,reason:'Archived after review'});
+ assert.deepEqual([s.teamPerformance(admin,a.id)[0].assigned_now,s.teamPerformance(admin,a.id)[0].interested_now],[0,0]);
+ const detail=s.employeeActivity(admin,a.id,{limit:2});
+ assert.deepEqual([detail.period.worked,detail.period.calls,detail.period.interested,detail.total],[3,4,2,4]);
+ assert.equal(detail.activity[0].lead_id,third);assert.equal(detail.activity.length,2);
+ assert.equal(s.employeeActivity(admin,a.id,{limit:2,page:2}).activity.length,2);
+ assert.equal(s.list(admin,{owner:b.id,status:'Interested'}).total,0);
+});
+
+test('employee activity date ranges are IST, pagination is bounded and employee details are admin-only',t=>{
+ const{s,admin,a,b}=fixture(t),[id]=add(s,admin);s.assign(admin,[id],a.id,'');
+ const insert=(at,kind,note)=>s.run('INSERT INTO events(lead_id,actor_id,kind,new_status,outcome,note,at) VALUES(?,?,?,?,?,?,?)',id,a.id,kind,'Interested','Connected',note,at);
+ insert('2026-12-15T18:29:59.999Z','call','Outside IST date');
+ insert('2026-12-15T18:30:00.000Z','call','Start of IST date');
+ insert('2026-12-16T18:29:59.999Z','communication','Last action within day');
+ insert('2026-12-16T18:29:59.999Z','worked','Same timestamp, higher ID');
+ insert('2026-12-16T18:30:00.000Z','campaign communication','Automated; excluded');
+ let d=s.employeeActivity(admin,a.id,{start:'2026-12-16',end:'2026-12-16'});
+ assert.equal(d.total,3);assert.equal(d.period.calls,1);assert.equal(d.period.legacy_updates,1);
+ assert.equal(d.activity[0].note,'Same timestamp, higher ID');assert.equal(d.member.last_activity.note,'Same timestamp, higher ID');
+ assert.equal(s.employeeActivity(admin,a.id,{start:'2026-12-01',end:'2026-12-01'}).total,0);
+ assert.equal(s.employeeActivity(admin,b.id).member.last_activity,null);
+ assert.throws(()=>s.teamPerformance(a),/Administrator/);
+ assert.throws(()=>s.employeeActivity(a,b.id),/Administrator/);
+ assert.throws(()=>s.employeeActivity(admin,9999),/Employee not found/);
+ assert.throws(()=>s.employeeActivity(admin,a.id,{limit:101}),/Invalid activity pagination/);
+ assert.throws(()=>s.employeeActivity(admin,a.id,{start:'2026-12-17',end:'2026-12-16'}),/valid date range/);
+ assert.ok(!('password' in d.member));
+});

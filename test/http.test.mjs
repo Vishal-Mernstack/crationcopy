@@ -25,5 +25,13 @@ test('HTTP integration: CSV, XLSX, role permissions and report',async(t)=>{
  r=await req('/api/leads/'+lead+'/work','POST',{version:r.obj.items[0].version,status:'Interested',note:'Good conversation',outcome:'Connected',temperature:'Hot',requestId:'http-call-1'});assert.equal(r.obj.status,'Interested');
  const day=new Intl.DateTimeFormat('en-CA',{timeZone:'Asia/Kolkata',year:'numeric',month:'2-digit',day:'2-digit'}).format(new Date());
  r=await req('/api/report/daily?start='+day+'&end='+day);assert.equal(r.obj[0].worked,1);
- assert.equal((await req('/api/users')).res.status,403);assert.equal((await fetch(base)).status,200);
+ assert.equal((await req('/api/users')).res.status,403);
+ assert.equal((await req('/api/team/performance')).res.status,403);
+ assert.equal((await req('/api/team/'+agent+'/activity')).res.status,403);
+ r=await req('/api/login','POST',{email:'admin@example.test',password:'test-password-123'});cookie=r.res.headers.get('set-cookie').split(';')[0];
+ r=await req('/api/team/performance');assert.equal(r.res.status,200);
+ const member=r.obj.find(u=>u.id===agent);assert.equal(member.interested_now,1);assert.equal(member.last_activity.note,'Good conversation');
+ r=await req('/api/team/'+agent+'/activity?start='+day+'&end='+day);assert.equal(r.res.status,200);assert.equal(r.obj.period.calls,1);assert.equal(r.obj.activity[0].lead_id,lead);
+ assert.equal((await req('/api/team/99999/activity')).res.status,404);
+ assert.equal((await fetch(base)).status,200);
 });

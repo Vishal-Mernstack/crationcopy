@@ -31,6 +31,7 @@ export function openStore(path){
  db.exec(`
  CREATE UNIQUE INDEX IF NOT EXISTS events_request ON events(actor_id,request_id) WHERE request_id IS NOT NULL;
  CREATE INDEX IF NOT EXISTS events_calls ON events(lead_id,assignment_id,kind);
+ CREATE INDEX IF NOT EXISTS events_actor_activity ON events(actor_id,at DESC,id DESC);
  CREATE INDEX IF NOT EXISTS leads_queue ON leads(archived_at,owner_id,status,follow_up);
  CREATE TABLE IF NOT EXISTS enquiries(id INTEGER PRIMARY KEY,lead_id INTEGER NOT NULL REFERENCES leads(id),external_id TEXT UNIQUE,course TEXT,source TEXT,campaign TEXT,at TEXT NOT NULL,consent TEXT,evidence TEXT);
  CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY,value TEXT NOT NULL);
@@ -116,6 +117,64 @@ export function openStore(path){
  FROM users u WHERE role='agent'`+filter+' ORDER BY u.name',s,e,s,e,s,e,s,e,s,e,s,e,s,e,...(actor.role==='admin'?[]:[actor.id]));}
  function dailyReport(actor,start,end){const [s,e]=dates(start,end);return all(`SELECT substr(datetime(v.at,'+5 hours','+30 minutes'),1,10) AS day,u.name,count(DISTINCT v.lead_id) AS worked,sum(v.kind='call') AS attempts,sum(v.kind='worked') AS legacy_updates FROM events v JOIN users u ON u.id=v.actor_id WHERE v.kind IN ('call','worked','communication') AND v.at>=? AND v.at<?`+(actor.role==='admin'?'':' AND v.actor_id=?')+' GROUP BY day,u.id ORDER BY day DESC,u.name',s,e,...(actor.role==='admin'?[]:[actor.id]));}
  function metrics(actor,start,end){const [s,e]=dates(start,end),f=actor.role==='admin'?'':' AND actor_id=?',args=actor.role==='admin'?[]:[actor.id];return get("SELECT count(DISTINCT lead_id) worked,sum(kind='call') attempts,count(DISTINCT CASE WHEN kind='call' AND new_status='Enrolled' THEN lead_id END) enrolled FROM events WHERE kind IN ('call','worked','communication') AND at>=? AND at<?"+f,s,e,...args);}
+ // Live ownership and historical employee work are separate measures.
+ // Assignment/reassignment events and automated campaign dispatches never count as employee work.
+ const employeeActivityKinds = "('call','worked','communication','consent','edited','reviewed','archived','restored')";
+ function teamPerformance(actor,employeeId=null){
+  admin(actor);
+  if(employeeId!==null&&(!Number.isSafeInteger(employeeId)||employeeId<1))fail('Invalid employee ID');
+  const rows=all(`
+   WITH inventory AS (
+    SELECT owner_id,count(*) AS assigned_now,
+      count(CASE WHEN status='Untouched' THEN 1 END) AS untouched_now,
+      count(CASE WHEN status='Contacting' THEN 1 END) AS contacting_now,
+      count(CASE WHEN status='Interested' THEN 1 END) AS interested_now,
+      count(CASE WHEN status='Interested' AND temperature='Hot' THEN 1 END) AS hot_now,
+      count(CASE WHEN status='Interested' AND temperature='Cold' THEN 1 END) AS cold_now,
+      count(CASE WHEN status='Interested' AND temperature='Future Prospect' THEN 1 END) AS future_now,
+      count(CASE WHEN status='Call Back' THEN 1 END) AS callback_now,
+      count(CASE WHEN status='Not Interested' THEN 1 END) AS not_interested_now,
+      count(CASE WHEN status='Not Workable' THEN 1 END) AS not_workable_now,
+      count(CASE WHEN status='Enrolled' THEN 1 END) AS enrolled_now,
+      count(CASE WHEN status='Converted' THEN 1 END) AS converted_now
+    FROM leads WHERE owner_id IS NOT NULL AND archived_at IS NULL GROUP BY owner_id
+   )
+   SELECT u.id,u.name,u.email,u.role,u.team,u.active,u.available,u.capacity,u.created_at,
+      COALESCE(i.assigned_now,0) assigned_now,COALESCE(i.untouched_now,0) untouched_now,
+      COALESCE(i.contacting_now,0) contacting_now,COALESCE(i.interested_now,0) interested_now,
+      COALESCE(i.hot_now,0) hot_now,COALESCE(i.cold_now,0) cold_now,COALESCE(i.future_now,0) future_now,
+      COALESCE(i.callback_now,0) callback_now,COALESCE(i.not_interested_now,0) not_interested_now,
+      COALESCE(i.not_workable_now,0) not_workable_now,COALESCE(i.enrolled_now,0) enrolled_now,
+      COALESCE(i.converted_now,0) converted_now,
+      e.id activity_id,e.at activity_at,e.kind activity_kind,e.lead_id activity_lead_id,l.name activity_lead_name,
+      e.outcome activity_outcome,e.new_status activity_status,e.note activity_note
+   FROM users u LEFT JOIN inventory i ON i.owner_id=u.id
+   LEFT JOIN events e ON e.id=(SELECT ev.id FROM events ev WHERE ev.actor_id=u.id AND ev.kind IN ${employeeActivityKinds} ORDER BY ev.at DESC,ev.id DESC LIMIT 1)
+   LEFT JOIN leads l ON l.id=e.lead_id
+   ${employeeId===null?'':'WHERE u.id=?'} ORDER BY u.name COLLATE NOCASE,u.id
+  `,...(employeeId===null?[]:[employeeId]));
+  return rows.map(({activity_id,activity_at,activity_kind,activity_lead_id,activity_lead_name,activity_outcome,activity_status,activity_note,...member})=>({
+   ...member,last_activity:activity_id===null?null:{id:activity_id,at:activity_at,kind:activity_kind,lead_id:activity_lead_id,lead_name:activity_lead_name,outcome:activity_outcome,new_status:activity_status,note:activity_note}
+  }));
+ }
+ function employeeActivity(actor,id,q={}){
+  admin(actor);
+  const member=teamPerformance(actor,id)[0];if(!member)fail('Employee not found',404);
+  const start=q.start??day(),end=q.end??day(),[s,e]=dates(start,end);
+  const page=Number(q.page??1),limit=Number(q.limit??20);
+  if(!Number.isSafeInteger(page)||page<1||page>100000||!Number.isSafeInteger(limit)||limit<1||limit>100)fail('Invalid activity pagination');
+  const range=`WHERE ev.actor_id=? AND ev.at>=? AND ev.at<? AND ev.kind IN ${employeeActivityKinds}`;
+  const period=get(`SELECT count(*) AS activities,
+      count(DISTINCT CASE WHEN ev.kind IN ('call','worked','communication') THEN ev.lead_id END) AS worked,
+      count(CASE WHEN ev.kind='call' THEN 1 END) AS calls,
+      count(DISTINCT CASE WHEN ev.kind='call' AND ev.new_status='Interested' THEN ev.lead_id END) AS interested,
+      count(DISTINCT CASE WHEN ev.kind='call' AND ev.new_status='Enrolled' THEN ev.lead_id END) AS enrolled,
+      count(CASE WHEN ev.kind='worked' THEN 1 END) AS legacy_updates
+     FROM events ev ${range}`,id,s,e);
+  const activity=all(`SELECT ev.id,ev.at,ev.kind,ev.lead_id,l.name lead_name,ev.previous_status,ev.new_status,ev.outcome,ev.direction,ev.channel,ev.note,ev.follow_up
+     FROM events ev JOIN leads l ON l.id=ev.lead_id ${range} ORDER BY ev.at DESC,ev.id DESC LIMIT ? OFFSET ?`,id,s,e,limit,(page-1)*limit);
+  return {member,start,end,period,activity,page,limit,total:period.activities};
+ }
  function settings(actor,input){admin(actor);if(input){const threshold=Number(input.retryThreshold);if(!Number.isInteger(threshold)||threshold<1||threshold>20)fail('Retry threshold 1–20 required');tx(()=>{for(const [key,value] of [['retry_threshold',threshold],['email_notifications',bool(input.emailNotifications)]])run('INSERT INTO settings VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',key,JSON.stringify(value));});}return{retryThreshold:setting('retry_threshold',3),emailNotifications:setting('email_notifications',false),rules:all('SELECT * FROM routing_rules ORDER BY id')};}
  function routing(actor,input){admin(actor);const team=required(input.team,'Team',100),course=clean(input.course,200),source=clean(input.source,200),enabled=Number(bool(input.enabled));if(input.id){if(!run('UPDATE routing_rules SET team=?,course=?,source=?,enabled=? WHERE id=?',team,course,source,enabled,Number(input.id)).changes)fail('Rule not found',404);}else run('INSERT INTO routing_rules(team,course,source,enabled) VALUES(?,?,?,?)',team,course,source,enabled);return settings(actor);}
  function notifications(actor){const t=now(),today=day();if(actor.role==='admin')for(const l of all("SELECT id,name FROM leads WHERE archived_at IS NULL AND status='Untouched' AND created_at<=? ORDER BY created_at LIMIT 100",new Date(Date.now()-86400000).toISOString()))notify(actor.id,'ageing',l.id+':'+today,'Untouched lead older than 24 hours: '+l.name,l.id);for(const l of all("SELECT id,name,follow_up,owner_id FROM leads WHERE archived_at IS NULL AND owner_id=? AND follow_up IS NOT NULL AND (CASE WHEN length(follow_up)=10 THEN follow_up<=? ELSE follow_up<=? END)",actor.id,today,t))notify(actor.id,'callback',l.id+':'+l.follow_up,'Callback due: '+l.name,l.id);return all('SELECT * FROM notifications WHERE user_id=? ORDER BY id DESC LIMIT 100',actor.id);}
@@ -140,5 +199,5 @@ export function openStore(path){
  function finishOutbox(id,{status,ref='',error=''}){if(!['Sent','Delivered','Failed'].includes(status))fail('Invalid provider status');return tx(()=>{const o=get("SELECT * FROM outbox WHERE id=? AND status='Sending'",id);if(!o)return;run('UPDATE outbox SET status=?,provider_ref=?,error=?,next_at=?,finished_at=? WHERE id=?',status,clean(ref,200),clean(error,300),new Date(Date.now()+60000*Math.pow(2,o.attempts)).toISOString(),now(),id);if(o.recipient_id){run('UPDATE recipients SET status=?,updated_at=? WHERE id=?',status,now(),o.recipient_id);const c=get('SELECT * FROM campaigns WHERE id=?',o.campaign_id),l=get('SELECT * FROM leads WHERE id=?',o.lead_id);event({leadId:l.id,assignmentId:l.assignment_id,actor:{id:c.approved_by},kind:'campaign communication',channel:o.channel,direction:'outbound',outcome:status,note:'Campaign: '+c.name,campaignId:c.id,metadata:{providerRef:ref,step:o.step}});const next=get('SELECT * FROM campaign_followups WHERE campaign_id=?',c.id);if(next&&o.step===1&&['Sent','Delivered'].includes(status)&&c.status==='Approved'&&l.consent==='opt-in'&&!l.archived_at){const due=new Date(Date.now()+next.delay_hours*3600000).toISOString();run('INSERT OR IGNORE INTO outbox(kind,recipient,channel,body,lead_id,campaign_id,recipient_id,next_at,dedupe,step) VALUES(?,?,?,?,?,?,?,?,?,2)','campaign',o.recipient,o.channel,next.template.replaceAll('{{name}}',l.name).replaceAll('{{course}}',l.course),l.id,c.id,o.recipient_id,due,'campaign:'+c.id+':'+l.id+':step2');}}});}
  function recoverOutbox(){// ambiguous in-flight messages are flagged; never automatically resend without provider idempotency
  run("UPDATE recipients SET status='Failed',updated_at=? WHERE id IN (SELECT recipient_id FROM outbox WHERE status='Sending')",now());run("UPDATE outbox SET status='Failed',attempts=3,error='Interrupted send; verify with provider before any retry' WHERE status='Sending'");}
- return{db,get,all,run,createUser,updateUser,login,session,logout:t=>run('DELETE FROM sessions WHERE token=?',hash(t||'')),preview,importRows,inbound,assign,autoAssign,work,edit,archive,reviewLead,communicate,list,detail,report,dailyReport,metrics,settings,routing,notifications,readNotifications:actor=>run('UPDATE notifications SET read_at=? WHERE user_id=? AND read_at IS NULL',now(),actor.id).changes,campaignPreview,createCampaign,approveCampaign,cancelCampaign,campaigns,campaignDetail,claimOutbox,finishOutbox,recoverOutbox,users:actor=>{admin(actor);return all('SELECT id,name,email,role,active,available,team,capacity,created_at FROM users ORDER BY name');},summary};
+ return{db,get,all,run,createUser,updateUser,login,session,logout:t=>run('DELETE FROM sessions WHERE token=?',hash(t||'')),preview,importRows,inbound,assign,autoAssign,work,edit,archive,reviewLead,communicate,list,detail,report,dailyReport,metrics,settings,routing,notifications,readNotifications:actor=>run('UPDATE notifications SET read_at=? WHERE user_id=? AND read_at IS NULL',now(),actor.id).changes,campaignPreview,createCampaign,approveCampaign,cancelCampaign,campaigns,campaignDetail,claimOutbox,finishOutbox,recoverOutbox,users:actor=>{admin(actor);return all('SELECT id,name,email,role,active,available,team,capacity,created_at FROM users ORDER BY name');},summary,teamPerformance,employeeActivity};
 }

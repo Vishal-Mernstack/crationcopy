@@ -50,6 +50,8 @@ const server=http.createServer(async(req,res)=>{
  if(p==='/api/users'&&m==='GET')return send(200,store.users(user));
  if(/^\/api\/users\/\d+$/.test(p)&&m==='PATCH')return send(200,store.updateUser(user,Number(p.split('/').pop()),await json(req)));
  if(p==='/api/users'&&m==='POST'){if(user.role!=='admin')fail('Administrator access required',403);return send(201,store.createUser(await json(req)));}
+ if(p==='/api/team/performance'&&m==='GET')return send(200,store.teamPerformance(user));
+ const employee=p.match(/^\/api\/team\/(\d+)\/activity$/);if(employee&&m==='GET')return send(200,store.employeeActivity(user,Number(employee[1]),Object.fromEntries(url.searchParams)));
  if(p==='/api/summary'&&m==='GET')return send(200,store.summary(user));
  if(p==='/api/leads'&&m==='GET')return send(200,store.list(user,Object.fromEntries(url.searchParams)));
  if(p==='/api/leads'&&m==='POST')return send(201,store.importRows(user,[await json(req)]));
