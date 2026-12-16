@@ -17,11 +17,12 @@ test('HTTP integration: CSV, XLSX, role permissions and report',async(t)=>{
  r=await req('/api/import','POST',Buffer.from('Customer Name,Customer Phone,Email,Course\n"Lead, One",9000000001,lead@example.test,PM\n'),{'X-File-Format':'csv','Content-Type':'application/octet-stream'});assert.equal(r.obj.inserted,1);
  const w=new ExcelJS.Workbook();const sh=w.addWorksheet('Leads');sh.addRow(['Name','Phone']);sh.addRow(['Second',9000000002]);const bytes=await w.xlsx.writeBuffer();
  r=await req('/api/import','POST',bytes,{'X-File-Format':'xlsx','Content-Type':'application/octet-stream'});assert.equal(r.obj.inserted,1);
+ const mapped=await req('/api/import/columns','POST',Buffer.from('Person,Contact,Program\nMapped,9000000003,BA\n'),{'X-File-Format':'csv','Content-Type':'application/octet-stream'});assert.equal(mapped.res.status,200);const p=await req('/api/import/map-preview','POST',{grid:mapped.obj.grid,mapping:{name:0,phone:1,email:-1,course:2,source:-1,campaign:-1}});assert.equal(p.obj.inserted,1);assert.equal(p.obj.rows[0].course,'BA');
  r=await req('/api/leads');assert.equal(r.obj.total,2);const lead=r.obj.items[0].id;
  r=await req('/api/assign','POST',{ids:[lead],ownerId:agent,reason:''});assert.equal(r.obj.assigned,1);
  r=await req('/api/login','POST',{email:'v@example.test',password:'test-password-123'});cookie=r.res.headers.get('set-cookie').split(';')[0];
  r=await req('/api/leads');assert.equal(r.obj.total,1);assert.equal(r.obj.items[0].status,'Untouched');
- r=await req('/api/leads/'+lead+'/work','POST',{version:r.obj.items[0].version,status:'Interested',note:'Good conversation'});assert.equal(r.obj.status,'Interested');
+ r=await req('/api/leads/'+lead+'/work','POST',{version:r.obj.items[0].version,status:'Interested',note:'Good conversation',outcome:'Connected',temperature:'Hot',requestId:'http-call-1'});assert.equal(r.obj.status,'Interested');
  const day=new Intl.DateTimeFormat('en-CA',{timeZone:'Asia/Kolkata',year:'numeric',month:'2-digit',day:'2-digit'}).format(new Date());
  r=await req('/api/report/daily?start='+day+'&end='+day);assert.equal(r.obj[0].worked,1);
  assert.equal((await req('/api/users')).res.status,403);assert.equal((await fetch(base)).status,200);
